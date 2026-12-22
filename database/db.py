@@ -20,14 +20,12 @@ async def init_db():
             )
         """)
 
-        cursor = await db.execute("PRAGMA table_info(users)")
-        columns = [row[1] for row in await cursor.fetchall()]
-
-        if "is_blocked" not in columns:
-            await db.execute("""
-                ALTER TABLE users
-                ADD COLUMN is_blocked INTEGER DEFAULT 0
-            """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS admins (
+                admin_id INTEGER PRIMARY KEY,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS subscriptions (
@@ -52,12 +50,14 @@ async def init_db():
             )
         """)
 
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS admins (
-                admin_id INTEGER PRIMARY KEY,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+        cursor = await db.execute("PRAGMA table_info(users)")
+        columns = [row[1] for row in await cursor.fetchall()]
+
+        if "is_blocked" not in columns:
+            await db.execute("""
+                ALTER TABLE users
+                ADD COLUMN is_blocked INTEGER DEFAULT 0
+            """)
 
         for admin_id in config.ADMIN_IDS:
             await db.execute("""
@@ -76,23 +76,30 @@ async def register_user(user):
             ON CONFLICT(user_id) DO UPDATE SET
                 username = excluded.username,
                 first_name = excluded.first_name
-        """, (user.id, user.username, user.first_name))
+        """, (
+            user.id,
+            user.username,
+            user.first_name
+        ))
 
         await db.commit()
 
 
 async def is_admin(user_id):
     async with aiosqlite.connect(config.DATABASE) as db:
-        cursor = await db.execute(
-            "SELECT 1 FROM admins WHERE admin_id = ?",
-            (user_id,)
-        )
+        cursor = await db.execute("""
+            SELECT 1 FROM admins
+            WHERE admin_id = ?
+        """, (user_id,))
+
         return await cursor.fetchone() is not None
 
 
 async def get_user_count():
     async with aiosqlite.connect(config.DATABASE) as db:
-        cursor = await db.execute("SELECT COUNT(*) FROM users")
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM users"
+        )
         return (await cursor.fetchone())[0]
 
 
@@ -119,6 +126,7 @@ async def get_subscription(user_id):
                 SET status = 'expired', updated_at = ?
                 WHERE user_id = ?
             """, (now, user_id))
+
             await db.commit()
             status = "expired"
 
@@ -152,8 +160,10 @@ async def grant_subscription(user_id, plan, days, admin_id):
             expires_at = now + days * 86400
 
         await db.execute("""
-            INSERT INTO subscriptions
-                (user_id, plan, expires_at, status, granted_by, updated_at)
+            INSERT INTO subscriptions (
+                user_id, plan, expires_at,
+                status, granted_by, updated_at
+            )
             VALUES (?, ?, ?, 'active', ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 plan = excluded.plan,
@@ -161,13 +171,27 @@ async def grant_subscription(user_id, plan, days, admin_id):
                 status = 'active',
                 granted_by = excluded.granted_by,
                 updated_at = excluded.updated_at
-        """, (user_id, plan, expires_at, admin_id, now))
+        """, (
+            user_id,
+            plan,
+            expires_at,
+            admin_id,
+            now
+        ))
 
         await db.execute("""
-            INSERT INTO subscription_history
-                (user_id, action, plan, days, admin_id, created_at)
+            INSERT INTO subscription_history (
+                user_id, action, plan,
+                days, admin_id, created_at
+            )
             VALUES (?, 'grant', ?, ?, ?, ?)
-        """, (user_id, plan, days, admin_id, now))
+        """, (
+            user_id,
+            plan,
+            days,
+            admin_id,
+            now
+        ))
 
         await db.commit()
 
@@ -195,10 +219,18 @@ async def revoke_subscription(user_id, admin_id):
         """, (now, user_id))
 
         await db.execute("""
-            INSERT INTO subscription_history
-                (user_id, action, plan, admin_id, created_at)
+            INSERT INTO subscription_history (
+                user_id, action, plan,
+                admin_id, created_at
+            )
             VALUES (?, 'revoke', ?, ?, ?)
-        """, (user_id, row[0], admin_id, now))
+        """, (
+            user_id,
+            row[0],
+            admin_id,
+            now
+        ))
 
         await db.commit()
+
         return True
