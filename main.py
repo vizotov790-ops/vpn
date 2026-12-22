@@ -1,3 +1,4 @@
+
 import logging
 from contextlib import asynccontextmanager
 
@@ -8,6 +9,7 @@ from aiogram.types import Update
 from config import config
 from bot.handlers import router
 from database.db import init_db
+from gateway import attach_gateway
 
 
 logging.basicConfig(level=logging.INFO)
@@ -32,6 +34,7 @@ async def lifespan(app: FastAPI):
     )
 
     logging.info("NEVPNBOT ULTRA MAX STARTED")
+    logging.info("NEVPN GATEWAY CORE LOADED")
 
     yield
 
@@ -41,9 +44,13 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="NeVPNbot ULTRA MAX",
-    version="1.0",
+    version="1.1",
     lifespan=lifespan
 )
+
+
+# Подключаем сетевой шлюз
+attach_gateway(app)
 
 
 @app.get("/")
@@ -51,8 +58,10 @@ async def home():
 
     return {
         "name": "NeVPNbot ULTRA MAX",
-        "version": "1.0",
-        "status": "online"
+        "version": "1.1",
+        "status": "online",
+        "gateway": "enabled",
+        "vpn_tunnel": "not_configured"
     }
 
 
@@ -60,7 +69,8 @@ async def home():
 async def health():
 
     return {
-        "status": "healthy"
+        "status": "healthy",
+        "service": "NEVPNBOT"
     }
 
 
