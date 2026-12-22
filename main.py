@@ -17,48 +17,51 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
 
+logger = logging.getLogger("nevpn.main")
+
 bot = Bot(token=config.BOT_TOKEN)
 dp = Dispatcher()
-
 dp.include_router(router)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     config.validate()
-
     await init_db()
 
     await bot.set_webhook(
         url=f"{config.WEBHOOK_URL}/telegram",
         secret_token=config.WEBHOOK_SECRET,
-        allowed_updates=dp.resolve_used_update_types(),
-        drop_pending_updates=True
+        allowed_updates=dp.resolve_used_update_types()
     )
 
-    logging.info("NEVPNBOT ULTRA MAX STARTED")
-    logging.info("NEVPN GATEWAY CORE LOADED")
+    logger.info("NEVPNBOT ULTRA MAX STARTED")
+    logger.info("NEVPN GATEWAY CORE LOADED")
+    logger.info("Telegram webhook configured")
 
-    yield
-
-    await bot.delete_webhook()
-    await bot.session.close()
+    try:
+        yield
+    finally:
+        # Не удаляем webhook при завершении старого процесса.
+        # Иначе он может удалить webhook нового экземпляра Render.
+        await bot.session.close()
+        logger.info("NEVPNBOT process stopped")
 
 
 app = FastAPI(
     title="NeVPNbot ULTRA MAX",
-    version="1.2",
+    version="1.3",
     lifespan=lifespan
 )
 
 attach_gateway(app)
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def home():
     return {
         "name": "NeVPNbot ULTRA MAX",
-        "version": "1.2",
+        "version": "1.3",
         "status": "online",
         "gateway": "enabled",
         "vpn_tunnel": "not_configured"
@@ -75,7 +78,6 @@ async def health():
 
 @app.post("/telegram")
 async def telegram_webhook(request: Request):
-
     secret = request.headers.get(
         "X-Telegram-Bot-Api-Secret-Token"
     )
@@ -99,8 +101,7 @@ async def telegram_webhook(request: Request):
         return {"ok": True}
 
     except Exception:
-        logging.exception("Telegram update processing failed")
-
+        logger.exception("Telegram update processing failed")
         raise HTTPException(
             status_code=500,
             detail="Update processing failed"
