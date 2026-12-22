@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
 from aiogram import Bot, Dispatcher
 from aiogram.types import Update
+from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import config
 from bot.handlers import router
@@ -20,13 +21,16 @@ logging.basicConfig(
 logger = logging.getLogger("nevpn.main")
 
 bot = Bot(token=config.BOT_TOKEN)
-dp = Dispatcher()
+
+# FSM для сценариев админ-панели
+dp = Dispatcher(storage=MemoryStorage())
 dp.include_router(router)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     config.validate()
+
     await init_db()
 
     await bot.set_webhook(
@@ -36,21 +40,20 @@ async def lifespan(app: FastAPI):
     )
 
     logger.info("NEVPNBOT ULTRA MAX STARTED")
-    logger.info("NEVPN GATEWAY CORE LOADED")
-    logger.info("Telegram webhook configured")
+    logger.info("SUBSCRIPTION SYSTEM LOADED")
+    logger.info("ADMIN FSM STORAGE ENABLED")
+    logger.info("TELEGRAM WEBHOOK CONFIGURED")
 
     try:
         yield
     finally:
-        # Не удаляем webhook при завершении старого процесса.
-        # Иначе он может удалить webhook нового экземпляра Render.
         await bot.session.close()
-        logger.info("NEVPNBOT process stopped")
+        logger.info("NEVPNBOT PROCESS STOPPED")
 
 
 app = FastAPI(
     title="NeVPNbot ULTRA MAX",
-    version="1.3",
+    version="2.0",
     lifespan=lifespan
 )
 
@@ -61,9 +64,10 @@ attach_gateway(app)
 async def home():
     return {
         "name": "NeVPNbot ULTRA MAX",
-        "version": "1.3",
+        "version": "2.0",
         "status": "online",
         "gateway": "enabled",
+        "subscription_system": "enabled",
         "vpn_tunnel": "not_configured"
     }
 
@@ -72,7 +76,8 @@ async def home():
 async def health():
     return {
         "status": "healthy",
-        "service": "NEVPNBOT"
+        "service": "NEVPNBOT",
+        "subscriptions": "enabled"
     }
 
 
@@ -101,7 +106,10 @@ async def telegram_webhook(request: Request):
         return {"ok": True}
 
     except Exception:
-        logger.exception("Telegram update processing failed")
+        logger.exception(
+            "Telegram update processing failed"
+        )
+
         raise HTTPException(
             status_code=500,
             detail="Update processing failed"
