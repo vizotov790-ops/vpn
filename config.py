@@ -1,12 +1,20 @@
+
 import os
+
 
 class Config:
     BOT_TOKEN = os.getenv("BOT_TOKEN", "")
     WEBHOOK_URL = os.getenv("RENDER_EXTERNAL_URL", "")
     WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 
+    ADMIN_IDS = [
+        int(value.strip())
+        for value in os.getenv("ADMIN_IDS", "").split(",")
+        if value.strip().isdigit()
+    ]
+
     APP_NAME = "NeVPNbot"
-    VERSION = "1.0 ULTRA MAX"
+    VERSION = "2.0 SUBSCRIPTIONS"
 
     DATABASE = "database/nevpn.db"
 
