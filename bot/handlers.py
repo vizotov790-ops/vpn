@@ -13,7 +13,6 @@ from aiogram.types import (
     InlineKeyboardButton
 )
 
-from config import config
 from database.db import (
     register_user,
     is_admin,
@@ -58,6 +57,7 @@ def main_keyboard(admin=False):
         ])
 
     buttons.extend([
+        [button("🔐 Подключить VPN", "vpn_connect")],
         [button("🎫 Моя подписка", "sub_my")],
         [
             InlineKeyboardButton(
@@ -68,7 +68,9 @@ def main_keyboard(admin=False):
         [button("❓ Помощь", "sub_help")]
     ])
 
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    return InlineKeyboardMarkup(
+        inline_keyboard=buttons
+    )
 
 
 def admin_keyboard():
@@ -129,7 +131,7 @@ async def show_home(message):
         "⚡ NEVPN ULTRA MAX\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         "Добро пожаловать!\n"
-        "Центр управления подпиской NeVPN.\n\n"
+        "Центр управления NeVPN.\n\n"
         "Выбери нужный раздел:",
         reply_markup=main_keyboard(admin)
     )
@@ -296,7 +298,10 @@ async def select_plan(callback: CallbackQuery, state: FSMContext):
                 f"Действует до: {format_date(expires_at)}"
             )
         except Exception:
-            logger.warning("User notification failed: %s", user_id)
+            logger.warning(
+                "User notification failed: %s",
+                user_id
+            )
 
     except Exception:
         logger.exception("Subscription grant failed")
@@ -356,7 +361,10 @@ async def receive_revoke_id(message: Message, state: FSMContext):
                 "⚠️ Твоя NEVPN подписка была отозвана."
             )
         except Exception:
-            logger.warning("Revocation notification failed: %s", user_id)
+            logger.warning(
+                "Revocation notification failed: %s",
+                user_id
+            )
     else:
         await message.answer(
             "Подписка не найдена или уже не активна.",
@@ -380,6 +388,33 @@ async def admin_stats(callback: CallbackQuery):
         "Оплата: DISABLED\n"
         "Выдача подписок: MANUAL",
         reply_markup=admin_keyboard()
+    )
+
+
+@router.callback_query(F.data == "vpn_connect")
+async def vpn_connect(callback: CallbackQuery):
+    await safe_answer(callback)
+
+    subscription = await get_subscription(
+        callback.from_user.id
+    )
+
+    if not subscription or subscription["status"] != "active":
+        await callback.message.answer(
+            "🔒 ДОСТУП ЗАКРЫТ\n\n"
+            "Для подключения нужна активная подписка.\n"
+            "Свяжись с администратором для покупки.",
+            reply_markup=back_keyboard()
+        )
+        return
+
+    await callback.message.answer(
+        "✅ ПОДПИСКА АКТИВНА\n\n"
+        f"Тариф: {subscription['plan']}\n"
+        f"Действует до: {format_date(subscription['expires_at'])}\n\n"
+        "⚠️ VPN-туннель ещё не настроен.\n"
+        "Подписка подтверждена, но реальное подключение пока недоступно.",
+        reply_markup=back_keyboard()
     )
 
 
@@ -433,6 +468,7 @@ async def help_callback(callback: CallbackQuery):
 
     await callback.message.answer(
         "❓ NEVPN HELP\n\n"
+        "🔐 Подключить VPN — проверка подписки.\n"
         "🎫 Моя подписка — просмотр срока действия.\n"
         "💎 Купить подписку — связь с администратором.\n"
         "/start — главное меню.",
