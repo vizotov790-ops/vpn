@@ -14,10 +14,14 @@ from aiogram.types import (
 from database.db import register_user, get_user_count
 
 router = Router()
+
 logger = logging.getLogger("nevpn.handlers")
 
 GATEWAY_SECRET = os.getenv("GATEWAY_SECRET", "")
-MAX_CONNECTIONS = int(os.getenv("GATEWAY_MAX_CONNECTIONS", "50"))
+
+MAX_CONNECTIONS = int(
+    os.getenv("GATEWAY_MAX_CONNECTIONS", "50")
+)
 
 
 def main_keyboard():
@@ -55,12 +59,14 @@ def main_keyboard():
 
 def back_keyboard():
     return InlineKeyboardMarkup(
-        inline_keyboard=[[
-            InlineKeyboardButton(
-                text="⬅️ Главное меню",
-                callback_data="vpn_home"
-            )
-        ]]
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Главное меню",
+                    callback_data="vpn_home"
+                )
+            ]
+        ]
     )
 
 
@@ -74,14 +80,17 @@ def home_text():
     )
 
 
-async def safe_callback_answer(callback):
+async def acknowledge(callback: CallbackQuery):
     try:
         await callback.answer()
-    except Exception:
-        logger.exception("Callback acknowledgement failed")
+    except Exception as error:
+        if "query is too old" in str(error).lower():
+            logger.warning("Expired callback ignored")
+        else:
+            logger.exception("Callback acknowledgement failed")
 
 
-async def safe_send(callback, text, keyboard=None):
+async def send_page(callback, text, keyboard=None):
     try:
         if callback.message:
             chat_id = callback.message.chat.id
@@ -91,11 +100,11 @@ async def safe_send(callback, text, keyboard=None):
         await callback.bot.send_message(
             chat_id=chat_id,
             text=text,
-            reply_markup=keyboard
+            reply_markup=keyboard or back_keyboard()
         )
 
     except Exception:
-        logger.exception("Could not send callback response")
+        logger.exception("Failed to send callback page")
 
 
 @router.message(Command("start"))
@@ -123,17 +132,6 @@ async def help_command(message: Message):
     )
 
 
-@router.message(Command("connect"))
-async def connect(message: Message):
-    await message.answer(
-        "🔐 NEVPN CONNECTION\n\n"
-        "Gateway: проверяется отдельно\n"
-        "VPN Tunnel: NOT CONFIGURED\n\n"
-        "Полноценный VPN пока не активирован.",
-        reply_markup=back_keyboard()
-    )
-
-
 @router.message(Command("profile"))
 async def profile(message: Message):
     user = message.from_user
@@ -144,6 +142,17 @@ async def profile(message: Message):
         f"Username: @{user.username or 'не задан'}\n"
         f"Имя: {user.first_name or 'не задано'}\n"
         "Аккаунт: ACTIVE",
+        reply_markup=back_keyboard()
+    )
+
+
+@router.message(Command("connect"))
+async def connect(message: Message):
+    await message.answer(
+        "🔐 NEVPN CONNECTION\n\n"
+        "Gateway: подготовлен\n"
+        "VPN Tunnel: NOT CONFIGURED\n\n"
+        "Полноценный VPN пока не активирован.",
         reply_markup=back_keyboard()
     )
 
@@ -161,117 +170,101 @@ async def status(message: Message):
         "Telegram Core: ONLINE\n"
         "API: ONLINE\n"
         f"Gateway Secret: {'CONFIGURED' if GATEWAY_SECRET else 'NOT CONFIGURED'}\n"
-        f"Лимит соединений: {MAX_CONNECTIONS}\n"
+        f"Connection Limit: {MAX_CONNECTIONS}\n"
         "VPN Tunnel: NOT CONFIGURED\n\n"
         f"Пользователей: {count}",
         reply_markup=back_keyboard()
     )
 
 
-@router.callback_query(F.data.in_({
-    "vpn_home",
-    "vpn_connect",
-    "vpn_servers",
-    "vpn_stats",
-    "vpn_profile",
-    "vpn_help"
-}))
-async def button_handler(callback: CallbackQuery):
-
-    await safe_callback_answer(callback)
-
-    try:
-        data = callback.data
-
-        if data == "vpn_home":
-            text = home_text()
-            keyboard = main_keyboard()
-
-        elif data == "vpn_connect":
-            text = (
-                "🔐 NEVPN CONNECTION\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                "Шлюз управления подготовлен.\n"
-                "VPN Tunnel: NOT CONFIGURED\n\n"
-                "Настоящий VPN-туннель пока не запущен."
-            )
-            keyboard = back_keyboard()
-
-        elif data == "vpn_servers":
-            text = (
-                "🌐 NEVPN SERVERS\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                "Основной узел: Render\n"
-                "Транспорт: WebSocket\n"
-                "Gateway: "
-                + ("CONFIGURED" if GATEWAY_SECRET else "NOT CONFIGURED")
-                + "\nVPN: NOT CONFIGURED\n\n"
-                "Сейчас работает один узел управления."
-            )
-            keyboard = back_keyboard()
-
-        elif data == "vpn_stats":
-            try:
-                count = await get_user_count()
-            except Exception:
-                logger.exception("Statistics failed")
-                count = "недоступно"
-
-            text = (
-                "📊 NEVPN STATISTICS\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"Пользователей: {count}\n"
-                f"Лимит соединений: {MAX_CONNECTIONS}\n"
-                "Транспорт: WebSocket\n"
-                "VPN-трафик: не запущен\n"
-                "Активные VPN-сессии: 0"
-            )
-            keyboard = back_keyboard()
-
-        elif data == "vpn_profile":
-            user = callback.from_user
-
-            text = (
-                "👤 NEVPN PROFILE\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                f"ID: {user.id}\n"
-                f"Username: @{user.username or 'не задан'}\n"
-                f"Имя: {user.first_name or 'не задано'}\n"
-                "Аккаунт: ACTIVE"
-            )
-            keyboard = back_keyboard()
-
-        else:
-            text = (
-                "❓ NEVPN HELP\n"
-                "━━━━━━━━━━━━━━━━━━\n\n"
-                "Подключение — состояние VPN.\n"
-                "Серверы — информация об узле.\n"
-                "Статистика — данные системы.\n"
-                "Профиль — данные аккаунта."
-            )
-            keyboard = back_keyboard()
-
-        await safe_send(callback, text, keyboard)
-
-    except Exception:
-        logger.exception("Button processing failed")
-
-        await safe_send(
-            callback,
-            "⚠️ Не удалось открыть раздел.\n"
-            "Попробуй ещё раз через главное меню.",
-            back_keyboard()
-        )
+@router.callback_query(F.data == "vpn_home")
+async def home_callback(callback: CallbackQuery):
+    await acknowledge(callback)
+    await send_page(
+        callback,
+        home_text(),
+        main_keyboard()
+    )
 
 
 @router.callback_query()
-async def unknown_button(callback: CallbackQuery):
-    await safe_callback_answer(callback)
+async def button_handler(callback: CallbackQuery):
+    await acknowledge(callback)
 
-    await safe_send(
+    data = callback.data
+
+    if data == "vpn_connect":
+        text = (
+            "🔐 NEVPN CONNECTION\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "Gateway: подготовлен\n"
+            "VPN Tunnel: NOT CONFIGURED\n\n"
+            "Полноценный VPN-туннель ещё не запущен."
+        )
+
+    elif data == "vpn_servers":
+        gateway = (
+            "CONFIGURED" if GATEWAY_SECRET
+            else "NOT CONFIGURED"
+        )
+
+        text = (
+            "🌐 NEVPN SERVERS\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "Основной узел: Render\n"
+            "Транспорт: WebSocket\n"
+            f"Gateway: {gateway}\n"
+            "VPN: NOT CONFIGURED\n\n"
+            "Доступен один узел управления."
+        )
+
+    elif data == "vpn_stats":
+        try:
+            count = await get_user_count()
+        except Exception:
+            logger.exception("Statistics failed")
+            count = "недоступно"
+
+        text = (
+            "📊 NEVPN STATISTICS\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"Пользователей: {count}\n"
+            f"Лимит соединений: {MAX_CONNECTIONS}\n"
+            "Транспорт: WebSocket\n"
+            "VPN-трафик: не запущен\n"
+            "Активные VPN-сессии: 0"
+        )
+
+    elif data == "vpn_profile":
+        user = callback.from_user
+
+        text = (
+            "👤 NEVPN PROFILE\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"ID: {user.id}\n"
+            f"Username: @{user.username or 'не задан'}\n"
+            f"Имя: {user.first_name or 'не задано'}\n"
+            "Аккаунт: ACTIVE"
+        )
+
+    elif data == "vpn_help":
+        text = (
+            "❓ NEVPN HELP\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "🔌 Подключение — состояние VPN.\n"
+            "🌐 Серверы — информация об узлах.\n"
+            "📊 Статистика — данные системы.\n"
+            "👤 Профиль — данные аккаунта."
+        )
+
+    else:
+        text = (
+            "Эта кнопка устарела.\n"
+            "Отправь /start для нового меню."
+        )
+
+    await send_page(
         callback,
-        "Эта кнопка устарела.\n"
-        "Отправь /start, чтобы открыть новое меню.",
+        text,
         back_keyboard()
     )
