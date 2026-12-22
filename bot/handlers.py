@@ -1,4 +1,5 @@
 
+import logging
 import os
 
 from aiogram import Router, F
@@ -13,6 +14,7 @@ from aiogram.types import (
 from database.db import register_user, get_user_count
 
 router = Router()
+logger = logging.getLogger("nevpn.handlers")
 
 GATEWAY_SECRET = os.getenv("GATEWAY_SECRET", "")
 MAX_CONNECTIONS = int(
@@ -51,7 +53,7 @@ def main_keyboard():
             ],
             [
                 InlineKeyboardButton(
-                    text="🔄 Обновить",
+                    text="🔄 Главное меню",
                     callback_data="vpn_home"
                 )
             ]
@@ -76,20 +78,46 @@ def home_text():
     return (
         "⚡ NEVPN ULTRA MAX\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        "Добро пожаловать в NeVPN!\n\n"
-        "Панель управления сервером.\n\n"
-        "Выбери нужный раздел ниже."
+        "Добро пожаловать!\n\n"
+        "Твой центр управления NeVPN.\n\n"
+        "Выбери нужный раздел:"
     )
+
+
+async def show_page(callback: CallbackQuery, text: str):
+    try:
+        await callback.answer()
+    except Exception:
+        logger.exception("Callback answer failed")
+
+    try:
+        if callback.message is None:
+            return
+
+        await callback.message.answer(
+            text,
+            reply_markup=back_keyboard()
+        )
+
+    except Exception:
+        logger.exception("Could not display callback page")
 
 
 @router.message(Command("start"))
 async def start(message: Message):
-    await register_user(message.from_user)
+    try:
+        await register_user(message.from_user)
 
-    await message.answer(
-        home_text(),
-        reply_markup=main_keyboard()
-    )
+        await message.answer(
+            home_text(),
+            reply_markup=main_keyboard()
+        )
+
+    except Exception:
+        logger.exception("Start command failed")
+        await message.answer(
+            "Не удалось открыть меню. Попробуй ещё раз."
+        )
 
 
 @router.message(Command("help"))
@@ -101,9 +129,7 @@ async def help_command(message: Message):
         "/connect — подключение\n"
         "/status — состояние системы\n"
         "/profile — твой профиль\n"
-        "/help — помощь\n\n"
-        "Для подключения настоящего VPN "
-        "ещё требуется настроить сетевой туннель.",
+        "/help — помощь",
         reply_markup=back_keyboard()
     )
 
@@ -125,7 +151,11 @@ async def profile(message: Message):
 
 @router.message(Command("status"))
 async def status(message: Message):
-    count = await get_user_count()
+    try:
+        count = await get_user_count()
+    except Exception:
+        logger.exception("Could not get user count")
+        count = "недоступно"
 
     gateway_status = (
         "CONFIGURED" if GATEWAY_SECRET else "NOT CONFIGURED"
@@ -139,9 +169,7 @@ async def status(message: Message):
         f"Gateway Secret: {gateway_status}\n"
         f"Connection Limit: {MAX_CONNECTIONS}\n"
         "VPN Tunnel: NOT CONFIGURED\n\n"
-        f"Пользователей: {count}\n\n"
-        "Внимание: шлюз пока не является "
-        "полноценным VPN-сервером.",
+        f"Пользователей: {count}",
         reply_markup=back_keyboard()
     )
 
@@ -151,109 +179,104 @@ async def connect(message: Message):
     await message.answer(
         "🔐 NEVPN CONNECTION\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        "Шлюз управления подготовлен.\n\n"
-        "Настоящий VPN-туннель пока не настроен.\n"
-        "Рабочую VPN-конфигурацию пока выдать нельзя.\n\n"
-        "Мы продолжаем разработку сетевого модуля.",
+        "Gateway: подготовлен\n"
+        "VPN Tunnel: NOT CONFIGURED\n\n"
+        "Настоящий VPN-туннель пока не активирован.",
         reply_markup=back_keyboard()
     )
 
 
 @router.callback_query(F.data == "vpn_home")
 async def home_callback(callback: CallbackQuery):
-    await callback.answer()
-    await callback.message.edit_text(
-        home_text(),
-        reply_markup=main_keyboard()
+    await show_page(
+        callback,
+        home_text()
     )
 
 
 @router.callback_query(F.data == "vpn_connect")
 async def connect_callback(callback: CallbackQuery):
-    await callback.answer()
-
-    await callback.message.edit_text(
+    await show_page(
+        callback,
         "🔐 NEVPN CONNECTION\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        "Шлюз управления подготовлен.\n\n"
-        "VPN-туннель: NOT CONFIGURED\n\n"
-        "Пока нельзя подключить устройство "
-        "как к полноценному VPN.\n\n"
-        "Следующий этап — разработка "
-        "сетевого транспортного модуля.",
-        reply_markup=back_keyboard()
+        "Gateway: подготовлен\n"
+        "VPN Tunnel: NOT CONFIGURED\n\n"
+        "Полноценное VPN-подключение пока не настроено."
     )
 
 
 @router.callback_query(F.data == "vpn_servers")
 async def servers_callback(callback: CallbackQuery):
-    await callback.answer()
-
     gateway_status = (
         "Настроен" if GATEWAY_SECRET else "Не настроен"
     )
 
-    await callback.message.edit_text(
+    await show_page(
+        callback,
         "🌐 NEVPN SERVERS\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         "Основной узел: Render\n"
         f"Gateway: {gateway_status}\n"
         "Транспорт: WebSocket\n"
-        "VPN: Не активирован\n\n"
-        "Сейчас используется один узел "
-        "управления. Полноценный VPN-сервер "
-        "ещё предстоит настроить.",
-        reply_markup=back_keyboard()
+        "VPN Tunnel: NOT CONFIGURED\n\n"
+        "Сейчас работает один узел управления."
     )
 
 
 @router.callback_query(F.data == "vpn_stats")
 async def stats_callback(callback: CallbackQuery):
-    await callback.answer()
+    try:
+        count = await get_user_count()
+    except Exception:
+        logger.exception("Statistics query failed")
+        count = "недоступно"
 
-    count = await get_user_count()
-
-    await callback.message.edit_text(
+    await show_page(
+        callback,
         "📊 NEVPN STATISTICS\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         f"Пользователей: {count}\n"
         f"Лимит шлюза: {MAX_CONNECTIONS}\n"
         "Транспорт: WebSocket\n"
         "VPN-трафик: Не запущен\n"
-        "Активные VPN-сессии: 0",
-        reply_markup=back_keyboard()
+        "Активные VPN-сессии: 0"
     )
 
 
 @router.callback_query(F.data == "vpn_profile")
 async def profile_callback(callback: CallbackQuery):
-    await callback.answer()
-
     user = callback.from_user
 
-    await callback.message.edit_text(
+    await show_page(
+        callback,
         "👤 NEVPN PROFILE\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         f"ID: {user.id}\n"
         f"Username: @{user.username or 'не задан'}\n"
         f"Имя: {user.first_name or 'не задано'}\n"
-        "Аккаунт: ACTIVE",
-        reply_markup=back_keyboard()
+        "Аккаунт: ACTIVE"
     )
 
 
 @router.callback_query(F.data == "vpn_help")
 async def help_callback(callback: CallbackQuery):
-    await callback.answer()
-
-    await callback.message.edit_text(
+    await show_page(
+        callback,
         "❓ NEVPN HELP\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         "🔌 Подключиться — состояние VPN.\n"
         "🌐 Серверы — информация об узлах.\n"
         "📊 Статистика — данные системы.\n"
         "👤 Профиль — данные аккаунта.\n\n"
-        "Для настоящего VPN ещё нужен "
-        "рабочий сетевой туннель.",
-        reply_markup=back_keyboard()
+        "VPN-туннель ещё предстоит настроить."
+    )
+
+
+@router.callback_query()
+async def unknown_callback(callback: CallbackQuery):
+    await show_page(
+        callback,
+        "Эта кнопка больше не поддерживается.\n"
+        "Открой главное меню командой /start."
     )
