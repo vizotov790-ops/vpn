@@ -11,6 +11,7 @@ from config import config
 from bot.handlers import router
 from database.db import init_db
 from gateway import attach_gateway
+from server_core import server_core
 
 
 logging.basicConfig(
@@ -22,7 +23,6 @@ logger = logging.getLogger("nevpn.main")
 
 bot = Bot(token=config.BOT_TOKEN)
 
-# FSM для сценариев админ-панели
 dp = Dispatcher(storage=MemoryStorage())
 dp.include_router(router)
 
@@ -31,8 +31,13 @@ dp.include_router(router)
 async def lifespan(app: FastAPI):
     config.validate()
 
+    # Инициализация основной базы
     await init_db()
 
+    # Инициализация NEVPN SERVER CORE
+    await server_core.initialize()
+
+    # Настройка Telegram webhook
     await bot.set_webhook(
         url=f"{config.WEBHOOK_URL}/telegram",
         secret_token=config.WEBHOOK_SECRET,
@@ -40,8 +45,8 @@ async def lifespan(app: FastAPI):
     )
 
     logger.info("NEVPNBOT ULTRA MAX STARTED")
-    logger.info("SUBSCRIPTION SYSTEM LOADED")
-    logger.info("ADMIN FSM STORAGE ENABLED")
+    logger.info("NEVPN SERVER CORE INITIALIZED")
+    logger.info("VPN CLIENT DATABASE READY")
     logger.info("TELEGRAM WEBHOOK CONFIGURED")
 
     try:
@@ -53,7 +58,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="NeVPNbot ULTRA MAX",
-    version="2.0",
+    version="2.1 SERVER CORE",
     lifespan=lifespan
 )
 
@@ -64,9 +69,11 @@ attach_gateway(app)
 async def home():
     return {
         "name": "NeVPNbot ULTRA MAX",
-        "version": "2.0",
+        "version": "2.1",
         "status": "online",
         "gateway": "enabled",
+        "server_core": "initialized",
+        "client_manager": "loaded",
         "subscription_system": "enabled",
         "vpn_tunnel": "not_configured"
     }
@@ -77,7 +84,7 @@ async def health():
     return {
         "status": "healthy",
         "service": "NEVPNBOT",
-        "subscriptions": "enabled"
+        "server_core": "initialized"
     }
 
 
