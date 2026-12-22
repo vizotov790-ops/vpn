@@ -1,0 +1,181 @@
+import asyncio
+import logging
+import os
+import shutil
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, HTTPException
+from aiogram import Bot, Dispatcher
+from aiogram.types import Update
+from aiogram.fsm.storage.memory import MemoryStorage
+
+from config import config
+from bot.handlers import router
+from database.db import init_db
+from gateway import attach_gateway
+from server_core import server_core
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+
+logger = logging.getLogger("nevpn.main")
+
+bot = Bot(token=config.BOT_TOKEN)
+
+dp = Dispatcher(storage=MemoryStorage())
+dp.include_router(router)
+
+xray_process = None
+xray_status = "not_configured"
+
+
+def find_xray_binary():
+    binary = os.getenv("XRAY_BIN", "xray")
+
+    if os.path.isfile(binary) and os.access(binary, os.X_OK):
+        return binary
+
+    return shutil.which(binary)
+
+
+async def start_xray():
+    global xray_process, xray_status
+
+    binary = find_xray_binary()
+    config_path = os.getenv("XRAY_CONFIG_PATH", "xray_config.json")
+
+    if not binary:
+        xray_status = "binary_missing"
+        logger.warning("Xray binary not found")
+        return
+
+    if not os.path.isfile(config_path):
+        xray_status = "config_missing"
+        logger.warning("Xray config not found: %s", config_path)
+        return
+
+    try:
+        xray_process = await asyncio.create_subprocess_exec(
+            binary,
+            "run",
+            "-c",
+            config_path,
+            stdout=asyncio.DEVNULL,
+            stderr=asyncio.DEVNULL,
+        )
+
+        await asyncio.sleep(0.5)
+
+        if xray_process.returncode is not None:
+            xray_status = "startup_failed"
+            logger.error("Xray exited during startup: %s", xray_process.returncode)
+            xray_process = None
+            return
+
+        xray_status = "running"
+        logger.info("Xray process started")
+
+    except Exception:
+        xray_status = "startup_failed"
+        logger.exception("Could not start Xray")
+
+
+async def stop_xray():
+    global xray_process, xray_status
+
+    if xray_process and xray_process.returncode is None:
+        xray_process.terminate()
+
+        try:
+            await asyncio.wait_for(xray_process.wait(), timeout=10)
+        except asyncio.TimeoutError:
+            xray_process.kill()
+            await xray_process.wait()
+
+    xray_process = None
+    xray_status = "stopped"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    config.validate()
+
+    await init_db()
+    await server_core.initialize()
+    await start_xray()
+
+    await bot.set_webhook(
+        url=f"{config.WEBHOOK_URL}/telegram",
+        secret_token=config.WEBHOOK_SECRET,
+        allowed_updates=dp.resolve_used_update_types(),
+    )
+
+    logger.info("NEVPNBOT ULTRA MAX STARTED")
+    logger.info("NEVPN SERVER CORE INITIALIZED")
+    logger.info("TELEGRAM WEBHOOK CONFIGURED")
+    logger.info("XRAY STATUS: %s", xray_status)
+
+    try:
+        yield
+    finally:
+        await stop_xray()
+        await bot.session.close()
+        logger.info("NEVPNBOT PROCESS STOPPED")
+
+
+app = FastAPI(
+    title="NeVPNbot ULTRA MAX",
+    version="2.2 VLESS GATEWAY",
+    lifespan=lifespan,
+)
+
+attach_gateway(app)
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+async def home():
+    return {
+        "name": "NeVPNbot ULTRA MAX",
+        "version": "2.2",
+        "status": "online",
+        "gateway": "enabled",
+        "server_core": "initialized",
+        "client_manager": "loaded",
+        "subscription_system": "enabled",
+        "xray": xray_status,
+        "vpn_tunnel": "process_running" if xray_status == "running" else "unavailable",
+    }
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "healthy",
+        "service": "NEVPNBOT",
+        "server_core": "initialized",
+        "xray": xray_status,
+    }
+
+
+@app.post("/telegram")
+async def telegram_webhook(request: Request):
+    secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+
+    if secret != config.WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    try:
+        data = await request.json()
+        update = Update.model_validate(data, context={"bot": bot})
+        await dp.feed_update(bot, update)
+        return {"ok": True}
+
+    except Exception:
+        logger.exception("Telegram update processing failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Update processing failed",
+        )
