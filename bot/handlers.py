@@ -1,6 +1,9 @@
-
+import io
 import logging
 from datetime import datetime, timezone
+from urllib.parse import quote
+
+import qrcode
 
 from aiogram import Router, F
 from aiogram.filters import Command
@@ -10,7 +13,8 @@ from aiogram.types import (
     Message,
     CallbackQuery,
     InlineKeyboardMarkup,
-    InlineKeyboardButton
+    InlineKeyboardButton,
+    BufferedInputFile,
 )
 
 from database.db import (
@@ -19,8 +23,11 @@ from database.db import (
     get_user_count,
     get_subscription,
     grant_subscription,
-    revoke_subscription
+    revoke_subscription,
 )
+
+from config import config
+from server_core import server_core
 
 
 router = Router()
@@ -32,19 +39,20 @@ PLANS = {
     "30": ("BASIC", 30),
     "90": ("PRO", 90),
     "180": ("ULTRA", 180),
-    "365": ("MAX", 365)
+    "365": ("MAX", 365),
 }
 
 
 class SubscriptionStates(StatesGroup):
     waiting_user_id = State()
     waiting_revoke_id = State()
+    waiting_device_name = State()
 
 
 def button(text, callback):
     return InlineKeyboardButton(
         text=text,
-        callback_data=callback
+        callback_data=callback,
     )
 
 
@@ -62,15 +70,13 @@ def main_keyboard(admin=False):
         [
             InlineKeyboardButton(
                 text="💎 Купить подписку",
-                url="https://t.me/fuckanomalsky"
+                url=f"https://t.me/{config.SUPPORT_USERNAME}",
             )
         ],
-        [button("❓ Помощь", "sub_help")]
+        [button("❓ Помощь", "sub_help")],
     ])
 
-    return InlineKeyboardMarkup(
-        inline_keyboard=buttons
-    )
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def admin_keyboard():
@@ -80,7 +86,7 @@ def admin_keyboard():
             [button("🔄 Продлить подписку", "admin_extend")],
             [button("🚫 Отозвать подписку", "admin_revoke")],
             [button("📊 Статистика", "admin_stats")],
-            [button("⬅️ Главное меню", "sub_home")]
+            [button("⬅️ Главное меню", "sub_home")],
         ]
     )
 
@@ -93,7 +99,7 @@ def plan_keyboard():
             [button("PRO · 90 дней", "plan_90")],
             [button("ULTRA · 180 дней", "plan_180")],
             [button("MAX · 365 дней", "plan_365")],
-            [button("⬅️ Назад", "admin_panel")]
+            [button("⬅️ Назад", "admin_panel")],
         ]
     )
 
@@ -108,9 +114,56 @@ def back_keyboard():
 
 def format_date(timestamp):
     return datetime.fromtimestamp(
-        timestamp,
-        timezone.utc
+        int(timestamp),
+        timezone.utc,
     ).strftime("%d.%m.%Y %H:%M UTC")
+
+
+def safe_device_name(value):
+    value = " ".join(value.strip().split())
+    return value[:40] or "Happ device"
+
+
+def build_vless_link(client_uuid, device_name):
+    required = (
+        config.VLESS_SERVER,
+        config.VLESS_PUBLIC_KEY,
+        config.VLESS_SHORT_ID,
+        config.VLESS_SNI,
+    )
+
+    if not all(required):
+        raise RuntimeError(
+            "VLESS Reality environment variables are incomplete"
+        )
+
+    name = quote(device_name, safe="")
+
+    return (
+        f"vless://{client_uuid}@{config.VLESS_SERVER}:"
+        f"{config.VLESS_PORT}"
+        f"?encryption=none"
+        f"&flow={config.VLESS_FLOW}"
+        f"&security=reality"
+        f"&sni={quote(config.VLESS_SNI, safe='')}"
+        f"&fp={config.VLESS_FINGERPRINT}"
+        f"&pbk={quote(config.VLESS_PUBLIC_KEY, safe='')}"
+        f"&sid={quote(config.VLESS_SHORT_ID, safe='')}"
+        f"&type=tcp"
+        f"#{name}"
+    )
+
+
+def create_qr(data):
+    image = qrcode.make(data)
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    output.seek(0)
+
+    return BufferedInputFile(
+        output.getvalue(),
+        filename="nevpn_happ_qr.png",
+    )
 
 
 async def safe_answer(callback):
@@ -128,12 +181,12 @@ async def show_home(message):
     admin = await check_admin(message.from_user.id)
 
     await message.answer(
-        "⚡ NEVPN ULTRA MAX\n"
+        "⚡ NEVPN ASTRA\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         "Добро пожаловать!\n"
         "Центр управления NeVPN.\n\n"
         "Выбери нужный раздел:",
-        reply_markup=main_keyboard(admin)
+        reply_markup=main_keyboard(admin),
     )
 
 
@@ -153,7 +206,7 @@ async def admin_command(message: Message):
     await message.answer(
         "⚙️ NEVPN ADMIN PANEL\n\n"
         "Выбери действие:",
-        reply_markup=admin_keyboard()
+        reply_markup=admin_keyboard(),
     )
 
 
@@ -171,8 +224,8 @@ async def home_callback(callback: CallbackQuery, state: FSMContext):
     admin = await check_admin(callback.from_user.id)
 
     await callback.message.answer(
-        "⚡ NEVPN ULTRA MAX\n\nГлавное меню:",
-        reply_markup=main_keyboard(admin)
+        "⚡ NEVPN ASTRA\n\nГлавное меню:",
+        reply_markup=main_keyboard(admin),
     )
 
 
@@ -188,7 +241,7 @@ async def admin_panel(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer(
         "⚙️ NEVPN ADMIN PANEL\n\n"
         "Управление подписками:",
-        reply_markup=admin_keyboard()
+        reply_markup=admin_keyboard(),
     )
 
 
@@ -205,7 +258,8 @@ async def admin_grant(callback: CallbackQuery, state: FSMContext):
     )
 
     action = (
-        "выдачи" if callback.data == "admin_grant"
+        "выдачи"
+        if callback.data == "admin_grant"
         else "продления"
     )
 
@@ -238,7 +292,7 @@ async def receive_user_id(message: Message, state: FSMContext):
     await message.answer(
         f"👤 Пользователь: {user_id}\n\n"
         "Выбери тариф:",
-        reply_markup=plan_keyboard()
+        reply_markup=plan_keyboard(),
     )
 
 
@@ -257,7 +311,7 @@ async def select_plan(callback: CallbackQuery, state: FSMContext):
     if not user_id:
         await callback.message.answer(
             "Сначала укажи Telegram ID.",
-            reply_markup=admin_keyboard()
+            reply_markup=admin_keyboard(),
         )
         return
 
@@ -274,7 +328,7 @@ async def select_plan(callback: CallbackQuery, state: FSMContext):
             user_id,
             plan,
             days,
-            callback.from_user.id
+            callback.from_user.id,
         )
 
         await state.clear()
@@ -286,7 +340,7 @@ async def select_plan(callback: CallbackQuery, state: FSMContext):
             f"Тариф: {plan}\n"
             f"Добавлено дней: {days}\n"
             f"Действует до: {format_date(expires_at)}",
-            reply_markup=admin_keyboard()
+            reply_markup=admin_keyboard(),
         )
 
         try:
@@ -295,12 +349,12 @@ async def select_plan(callback: CallbackQuery, state: FSMContext):
                 "🎉 ТЕБЕ ВЫДАНА NEVPN ПОДПИСКА!\n\n"
                 f"Тариф: {plan}\n"
                 f"Срок: {days} дней\n"
-                f"Действует до: {format_date(expires_at)}"
+                f"Действует до: {format_date(expires_at)}",
             )
         except Exception:
             logger.warning(
                 "User notification failed: %s",
-                user_id
+                user_id,
             )
 
     except Exception:
@@ -344,7 +398,7 @@ async def receive_revoke_id(message: Message, state: FSMContext):
 
     result = await revoke_subscription(
         user_id,
-        message.from_user.id
+        message.from_user.id,
     )
 
     await state.clear()
@@ -352,23 +406,23 @@ async def receive_revoke_id(message: Message, state: FSMContext):
     if result:
         await message.answer(
             f"✅ Подписка пользователя {user_id} отозвана.",
-            reply_markup=admin_keyboard()
+            reply_markup=admin_keyboard(),
         )
 
         try:
             await message.bot.send_message(
                 user_id,
-                "⚠️ Твоя NEVPN подписка была отозвана."
+                "⚠️ Твоя NEVPN подписка была отозвана.",
             )
         except Exception:
             logger.warning(
                 "Revocation notification failed: %s",
-                user_id
+                user_id,
             )
     else:
         await message.answer(
             "Подписка не найдена или уже не активна.",
-            reply_markup=admin_keyboard()
+            reply_markup=admin_keyboard(),
         )
 
 
@@ -387,13 +441,14 @@ async def admin_stats(callback: CallbackQuery):
         f"Пользователей: {count}\n"
         "Оплата: DISABLED\n"
         "Выдача подписок: MANUAL",
-        reply_markup=admin_keyboard()
+        reply_markup=admin_keyboard(),
     )
 
 
 @router.callback_query(F.data == "vpn_connect")
-async def vpn_connect(callback: CallbackQuery):
+async def vpn_connect(callback: CallbackQuery, state: FSMContext):
     await safe_answer(callback)
+    await state.clear()
 
     subscription = await get_subscription(
         callback.from_user.id
@@ -404,18 +459,130 @@ async def vpn_connect(callback: CallbackQuery):
             "🔒 ДОСТУП ЗАКРЫТ\n\n"
             "Для подключения нужна активная подписка.\n"
             "Свяжись с администратором для покупки.",
-            reply_markup=back_keyboard()
+            reply_markup=back_keyboard(),
         )
         return
 
+    if not all((
+        config.VLESS_SERVER,
+        config.VLESS_PUBLIC_KEY,
+        config.VLESS_SHORT_ID,
+        config.VLESS_SNI,
+    )):
+        await callback.message.answer(
+            "⚠️ VLESS REALITY ЕЩЁ НЕ НАСТРОЕН\n\n"
+            "Подписка активна, но параметры VPN-сервера "
+            "пока не заданы.",
+            reply_markup=back_keyboard(),
+        )
+        return
+
+    await state.set_state(
+        SubscriptionStates.waiting_device_name
+    )
+
     await callback.message.answer(
-        "✅ ПОДПИСКА АКТИВНА\n\n"
+        "✅ ПОДПИСКА ПОДТВЕРЖДЕНА\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
         f"Тариф: {subscription['plan']}\n"
         f"Действует до: {format_date(subscription['expires_at'])}\n\n"
-        "⚠️ VPN-туннель ещё не настроен.\n"
-        "Подписка подтверждена, но реальное подключение пока недоступно.",
-        reply_markup=back_keyboard()
+        "📱 Напиши название устройства.\n"
+        "Например: Android, Samsung или Laptop.\n\n"
+        "Для отмены отправь /cancel."
     )
+
+
+@router.message(SubscriptionStates.waiting_device_name)
+async def create_vpn_device(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("❌ Напиши название устройства.")
+        return
+
+    device_name = safe_device_name(message.text)
+
+    subscription = await get_subscription(
+        message.from_user.id
+    )
+
+    if not subscription or subscription["status"] != "active":
+        await state.clear()
+        await message.answer(
+            "🔒 Подписка неактивна. Доступ закрыт.",
+            reply_markup=back_keyboard(),
+        )
+        return
+
+    try:
+        client = server_core.register_client(
+            message.from_user.id,
+            device_name,
+        )
+
+        if not client:
+            await message.answer(
+                "❌ Не удалось создать устройство. "
+                "Возможно, достигнут лимит устройств."
+            )
+            return
+
+        client_id = client["client_id"]
+        client_uuid = client["vless_uuid"]
+
+        activated = server_core.activate_client(
+            client_id,
+            message.from_user.id,
+        )
+
+        if not activated:
+            server_core.revoke_client(
+                client_id,
+                message.from_user.id,
+            )
+            raise RuntimeError("Device activation failed")
+
+        vless_link = build_vless_link(
+            client_uuid,
+            device_name,
+        )
+
+        qr_photo = create_qr(vless_link)
+
+        await state.clear()
+
+        await message.answer_photo(
+            photo=qr_photo,
+            caption=(
+                "🔐 NEVPN ASTRA — HAPP\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
+                f"📱 Устройство: {device_name}\n"
+                f"🎫 Тариф: {subscription['plan']}\n"
+                f"📅 До: {format_date(subscription['expires_at'])}\n\n"
+                "QR-код содержит персональную конфигурацию VLESS Reality."
+            ),
+        )
+
+        await message.answer(
+            "🔗 ТВОЯ ПЕРСОНАЛЬНАЯ ССЫЛКА\n\n"
+            f"`{vless_link}`\n\n"
+            "📲 Как подключиться:\n"
+            "1. Установи Happ.\n"
+            "2. Открой приложение.\n"
+            "3. Нажми «+» или «Добавить конфигурацию».\n"
+            "4. Отсканируй QR-код или импортируй ссылку.\n"
+            "5. Выбери конфигурацию и подключись.\n\n"
+            "⚠️ Не передавай ссылку и QR-код другим людям.",
+            parse_mode="Markdown",
+            reply_markup=back_keyboard(),
+        )
+
+    except Exception:
+        logger.exception("VLESS device creation failed")
+
+        await message.answer(
+            "❌ Не удалось создать конфигурацию.\n\n"
+            "Проверь настройки VLESS Reality и журнал Render.",
+            reply_markup=back_keyboard(),
+        )
 
 
 @router.callback_query(F.data == "sub_my")
@@ -458,7 +625,7 @@ async def my_subscription(callback: CallbackQuery):
 
     await callback.message.answer(
         text,
-        reply_markup=back_keyboard()
+        reply_markup=back_keyboard(),
     )
 
 
@@ -468,9 +635,10 @@ async def help_callback(callback: CallbackQuery):
 
     await callback.message.answer(
         "❓ NEVPN HELP\n\n"
-        "🔐 Подключить VPN — проверка подписки.\n"
+        "🔐 Подключить VPN — создание конфигурации Happ.\n"
         "🎫 Моя подписка — просмотр срока действия.\n"
         "💎 Купить подписку — связь с администратором.\n"
-        "/start — главное меню.",
-        reply_markup=back_keyboard()
+        "/start — главное меню.\n"
+        "/cancel — отмена текущего действия.",
+        reply_markup=back_keyboard(),
     )
