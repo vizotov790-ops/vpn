@@ -4,8 +4,8 @@ import json
 import logging
 import os
 import sqlite3
-
-from datetime import datetime, timezone
+import time
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 
@@ -15,32 +15,43 @@ from database.db import init_db
 from server_core import server_core
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
-)
-
-logger = logging.getLogger("NeVPN")
-
+# ==========================================
+# NEVPNBOT CLOUD — ASTRA REALITY
+# ==========================================
 
 HOST = "0.0.0.0"
 PORT = int(os.getenv("PORT", "10000"))
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+)
+
+logger = logging.getLogger("NeVPNbot")
+
+
+# ==========================================
+# DATABASE
+# ==========================================
 
 def get_active_xray_clients():
-    now = int(
-        datetime.now(timezone.utc).timestamp()
-    )
+    """Получение активных VPN-клиентов."""
 
-    connection = sqlite3.connect(
-        config.DATABASE,
-        timeout=30
-    )
+    database_path = config.DATABASE
 
+    if not os.path.exists(database_path):
+        logger.error("Database not found: %s", database_path)
+        return []
+
+    now = time.time()
+
+    connection = sqlite3.connect(database_path)
     connection.row_factory = sqlite3.Row
 
     try:
-        rows = connection.execute("""
+        cursor = connection.cursor()
+
+        cursor.execute("""
             SELECT DISTINCT
                 vc.client_id,
                 vc.user_id,
@@ -51,79 +62,91 @@ def get_active_xray_clients():
             INNER JOIN subscriptions AS s
                 ON s.user_id = vc.user_id
             WHERE vc.status = 'active'
-              AND s.status = 'active'
-              AND CAST(s.expires_at AS REAL) > ?
+                AND s.status = 'active'
+                AND CAST(s.expires_at AS REAL) > ?
             ORDER BY vc.created_at ASC
-        """, (now,)).fetchall()
+        """, (now,))
 
-        return [dict(row) for row in rows]
+        rows = cursor.fetchall()
+
+        return [
+            {
+                "client_id": row["client_id"],
+                "user_id": row["user_id"],
+                "client_name": row["client_name"],
+                "vless_uuid": row["vless_uuid"],
+                "status": row["status"]
+            }
+            for row in rows
+        ]
 
     finally:
         connection.close()
 
 
-async def send_response(
-    writer,
-    status_code,
-    body,
-    content_type="application/json"
-):
-    status_text = {
+# ==========================================
+# HTTP RESPONSE
+# ==========================================
+
+async def send_response(writer, status, data):
+    """Отправка HTTP JSON-ответа."""
+
+    body = json.dumps(
+        data,
+        ensure_ascii=False
+    ).encode("utf-8")
+
+    reasons = {
         200: "OK",
         401: "Unauthorized",
         404: "Not Found",
-        503: "Service Unavailable",
-        500: "Internal Server Error"
-    }.get(status_code, "OK")
+        500: "Internal Server Error",
+        503: "Service Unavailable"
+    }
 
-    if isinstance(body, dict):
-        body = json.dumps(
-            body,
-            ensure_ascii=False
-        )
-
-    payload = body.encode("utf-8")
+    reason = reasons.get(status, "Unknown")
 
     headers = (
-        f"HTTP/1.1 {status_code} {status_text}\r\n"
-        f"Content-Type: {content_type}; charset=utf-8\r\n"
-        f"Content-Length: {len(payload)}\r\n"
+        f"HTTP/1.1 {status} {reason}\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        f"Content-Length: {len(body)}\r\n"
         "Connection: close\r\n"
-        "Cache-Control: no-store\r\n"
         "\r\n"
     )
 
-    writer.write(
-        headers.encode("utf-8") + payload
-    )
-
+    writer.write(headers.encode("utf-8") + body)
     await writer.drain()
 
 
+# ==========================================
+# HTTP HANDLER
+# ==========================================
+
 async def handle_http(reader, writer):
+
     try:
-        request = await asyncio.wait_for(
+        raw_request = await asyncio.wait_for(
             reader.readuntil(b"\r\n\r\n"),
             timeout=10
         )
 
-        lines = request.decode(
+        request = raw_request.decode(
             "utf-8",
-            errors="replace"
-        ).split("\r\n")
+            errors="ignore"
+        )
 
-        request_line = lines[0].split()
+        lines = request.split("\r\n")
 
-        if len(request_line) < 2:
-            await send_response(
-                writer,
-                404,
-                {"error": "Invalid request"}
-            )
+        if not lines:
             return
 
-        method = request_line[0]
-        path = request_line[1]
+        request_parts = lines[0].split()
+
+        if len(request_parts) < 2:
+            return
+
+        method = request_parts[0].upper()
+        path = request_parts[1]
 
         headers = {}
 
@@ -132,53 +155,58 @@ async def handle_http(reader, writer):
                 key, value = line.split(":", 1)
                 headers[key.strip().lower()] = value.strip()
 
-        if method != "GET":
-            await send_response(
-                writer,
-                404,
-                {"error": "Not found"}
-            )
-            return
+        # ----------------------------------
+        # HEALTH CHECK
+        # ----------------------------------
 
-        if path in ("/", "/health"):
+        if method == "GET" and path in ("/", "/health"):
+
             await send_response(
                 writer,
                 200,
                 {
-                    "name": config.APP_NAME,
+                    "app": config.APP_NAME,
                     "version": config.VERSION,
                     "status": "online",
                     "telegram_bot": "running",
                     "health": "ok",
-                    "vpn_protocol": "VLESS Reality",
-                    "vpn_server": "external"
+                    "vpn_protocol": "VLESS Reality"
                 }
             )
+
             return
 
-        if path == "/internal/xray/clients":
+        # ----------------------------------
+        # XRAY CLIENT SYNCHRONIZATION
+        # ----------------------------------
+
+        if method == "GET" and path == "/internal/xray/clients":
+
             expected_token = config.XRAY_SYNC_TOKEN
 
             if not expected_token:
                 await send_response(
                     writer,
                     503,
-                    {"error": "Sync token not configured"}
+                    {
+                        "status": "error",
+                        "message": "XRAY_SYNC_TOKEN is not configured"
+                    }
                 )
                 return
 
-            authorization = headers.get(
-                "authorization",
-                ""
-            )
+            authorization = headers.get("authorization", "")
 
-            expected_auth = "Bearer " + expected_token
+            expected_authorization = f"Bearer {expected_token}"
 
-            if authorization != expected_auth:
+            if authorization != expected_authorization:
                 await send_response(
                     writer,
                     401,
-                    {"error": "Unauthorized"}
+                    {
+                        "status": "error",
+                        "message": "Unauthorized"
+                    }
                 )
                 return
 
@@ -193,56 +221,99 @@ async def handle_http(reader, writer):
                     "clients": clients
                 }
             )
+
             return
+
+        # ----------------------------------
+        # UNKNOWN ROUTE
+        # ----------------------------------
 
         await send_response(
             writer,
             404,
-            {"error": "Not found"}
+            {
+                "status": "error",
+                "message": "Not found"
+            }
         )
 
+    except asyncio.IncompleteReadError:
+        # Render health-check может закрыть соединение.
+        logger.debug("HTTP connection closed before request completed")
+
     except asyncio.TimeoutError:
-        logger.warning("HTTP request timeout")
+        logger.debug("HTTP request timeout")
 
     except Exception:
-        logger.exception("HTTP request failed")
+        logger.exception("HTTP handler error")
 
         try:
             await send_response(
                 writer,
                 500,
-                {"error": "Internal server error"}
+                {
+                    "status": "error",
+                    "message": "Internal server error"
+                }
             )
         except Exception:
             pass
 
     finally:
-        writer.close()
-
         try:
+            writer.close()
             await writer.wait_closed()
         except Exception:
             pass
 
 
+# ==========================================
+# MAIN
+# ==========================================
+
 async def main():
+
+    logger.info("Starting %s", config.APP_NAME)
+
     if not config.BOT_TOKEN:
         raise RuntimeError(
-            "BOT_TOKEN не задан в переменных Render"
+            "BOT_TOKEN is missing in Render Environment"
         )
 
-    if not config.XRAY_SYNC_TOKEN:
-        raise RuntimeError(
-            "XRAY_SYNC_TOKEN не задан в Render"
+    # Создаём папку базы, если её ещё нет.
+    database_path = Path(config.DATABASE)
+
+    if database_path.parent != Path("."):
+        database_path.parent.mkdir(
+            parents=True,
+            exist_ok=True
         )
 
-    init_db()
+    # ВАЖНО: база инициализируется ДО запуска бота.
+    # init_db — асинхронная функция.
+    logger.info("Initializing database...")
+
+    await init_db()
+
+    logger.info("Database initialization completed")
+
+    # Инициализация VPN-ядра.
     server_core.initialize()
 
-    bot = Bot(token=config.BOT_TOKEN)
-    dp = Dispatcher()
+    logger.info("VPN server core initialized")
 
-    dp.include_router(router)
+    # --------------------------------------
+    # TELEGRAM BOT
+    # --------------------------------------
+
+    bot = Bot(token=config.BOT_TOKEN)
+
+    dispatcher = Dispatcher()
+    dispatcher.include_router(router)
+
+    # --------------------------------------
+    # HTTP SERVER FOR RENDER
+    # --------------------------------------
 
     http_server = await asyncio.start_server(
         handle_http,
@@ -257,25 +328,39 @@ async def main():
     )
 
     try:
-        await bot.delete_webhook(
-            drop_pending_updates=True
-        )
+        # Удаляем webhook перед Long Polling.
+        await bot.delete_webhook()
 
-        polling_task = asyncio.create_task(
-            dp.start_polling(bot)
-        )
+        logger.info("Starting Telegram polling...")
 
-        async with http_server:
-            await polling_task
+        await dispatcher.start_polling(
+            bot,
+            allowed_updates=dispatcher.resolve_used_update_types()
+        )
 
     finally:
+        logger.info("Stopping NeVPNbot...")
+
         http_server.close()
         await http_server.wait_closed()
+
         await bot.session.close()
 
+        logger.info("NeVPNbot stopped")
+
+
+# ==========================================
+# ENTRY POINT
+# ==========================================
 
 if __name__ == "__main__":
+
     try:
         asyncio.run(main())
+
     except KeyboardInterrupt:
-        logger.info("NeVPN stopped")
+        logger.info("Application stopped manually")
+
+    except Exception:
+        logger.exception("CRITICAL APPLICATION ERROR")
+        raise
