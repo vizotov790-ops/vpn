@@ -1,10 +1,9 @@
-import os
-import time
-import uuid
 import hashlib
 import logging
+import sqlite3
+import uuid
 
-import aiosqlite
+from datetime import datetime, timezone
 
 from config import config
 
@@ -13,117 +12,162 @@ logger = logging.getLogger("nevpn.server_core")
 
 
 class NeVPNServerCore:
-    """SQLite-backed VPN device registry with per-device VLESS UUIDs."""
-
-    VERSION = "1.1 ULTRA"
+    VERSION = "4.0 ASTRA REALITY"
     MAX_DEVICES = 5
 
     def __init__(self):
         self.database = config.DATABASE
 
-    @staticmethod
-    def generate_client_id(user_id: int) -> str:
-        value = f"{user_id}:{uuid.uuid4().hex}"
-        return hashlib.sha256(value.encode()).hexdigest()
+    def _connect(self):
+        connection = sqlite3.connect(
+            self.database,
+            timeout=30
+        )
+        connection.row_factory = sqlite3.Row
+        return connection
 
     @staticmethod
-    def generate_vless_uuid() -> str:
-        return str(uuid.uuid4())
+    def _now():
+        return int(
+            datetime.now(timezone.utc).timestamp()
+        )
 
-    async def initialize(self):
-        os.makedirs(os.path.dirname(self.database) or ".", exist_ok=True)
-
-        async with aiosqlite.connect(self.database) as db:
-            await db.execute("""
+    def initialize(self):
+        with self._connect() as connection:
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS vpn_clients (
                     client_id TEXT PRIMARY KEY,
                     user_id INTEGER NOT NULL,
                     client_name TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    vless_uuid TEXT
                 )
             """)
 
-            # Safe migration for databases created by the previous version.
-            cursor = await db.execute("PRAGMA table_info(vpn_clients)")
-            columns = {row[1] for row in await cursor.fetchall()}
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(vpn_clients)"
+                ).fetchall()
+            }
 
             if "vless_uuid" not in columns:
-                await db.execute(
-                    "ALTER TABLE vpn_clients ADD COLUMN vless_uuid TEXT"
-                )
+                connection.execute("""
+                    ALTER TABLE vpn_clients
+                    ADD COLUMN vless_uuid TEXT
+                """)
 
-            # Existing records receive their own UUID without changing their IDs.
-            cursor = await db.execute("""
+            rows = connection.execute("""
                 SELECT client_id
                 FROM vpn_clients
-                WHERE vless_uuid IS NULL OR vless_uuid = ''
-            """)
-            old_clients = await cursor.fetchall()
+                WHERE vless_uuid IS NULL
+                   OR vless_uuid = ''
+            """).fetchall()
 
-            for row in old_clients:
-                await db.execute("""
+            for row in rows:
+                connection.execute("""
                     UPDATE vpn_clients
                     SET vless_uuid = ?
                     WHERE client_id = ?
-                """, (self.generate_vless_uuid(), row[0]))
+                """, (
+                    str(uuid.uuid4()),
+                    row["client_id"]
+                ))
 
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_vpn_clients_user
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_vpn_clients_user
                 ON vpn_clients(user_id)
             """)
 
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_vpn_clients_user_status
-                ON vpn_clients(user_id, status)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_vpn_clients_status
+                ON vpn_clients(status)
             """)
 
-            await db.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_vpn_clients_vless_uuid
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                idx_vpn_clients_uuid
                 ON vpn_clients(vless_uuid)
-                WHERE vless_uuid IS NOT NULL
             """)
 
-            await db.commit()
+        logger.info("NeVPN Server Core initialized")
 
-        logger.info("NEVPN SERVER CORE INITIALIZED")
+    def check_access(self, user_id):
+        now = self._now()
 
-    async def register_client(self, user_id: int, client_name: str):
-        if user_id <= 0:
-            raise ValueError("Invalid user ID")
+        with self._connect() as connection:
+            row = connection.execute("""
+                SELECT status, expires_at
+                FROM subscriptions
+                WHERE user_id = ?
+                ORDER BY expires_at DESC
+                LIMIT 1
+            """, (int(user_id),)).fetchone()
 
-        client_name = client_name.strip()
-        if not client_name or len(client_name) > 64:
-            raise ValueError("Invalid client name")
+        if not row:
+            return False
 
-        access = await self.check_access(user_id)
-        if not access["allowed"]:
-            raise PermissionError(access["reason"])
+        try:
+            return (
+                row["status"] == "active"
+                and float(row["expires_at"]) > now
+            )
+        except (TypeError, ValueError):
+            return False
 
-        now = int(time.time())
-        client_id = self.generate_client_id(user_id)
-        vless_uuid = self.generate_vless_uuid()
+    @staticmethod
+    def generate_vless_uuid():
+        return str(uuid.uuid4())
 
-        async with aiosqlite.connect(self.database) as db:
-            # Serialize device-count check + insert to prevent exceeding the cap.
-            await db.execute("BEGIN IMMEDIATE")
+    @staticmethod
+    def generate_client_id(user_id):
+        unique_value = (
+            str(user_id)
+            + ":"
+            + str(uuid.uuid4())
+        )
 
-            cursor = await db.execute("""
-                SELECT COUNT(*)
+        return hashlib.sha256(
+            unique_value.encode()
+        ).hexdigest()[:32]
+
+    def register_client(self, user_id, client_name):
+        user_id = int(user_id)
+        client_name = str(client_name).strip()
+
+        if not client_name:
+            raise ValueError("Название устройства пустое")
+
+        if len(client_name) > 40:
+            raise ValueError("Название устройства слишком длинное")
+
+        if not self.check_access(user_id):
+            raise PermissionError(
+                "Активная подписка не найдена"
+            )
+
+        with self._connect() as connection:
+            count = connection.execute("""
+                SELECT COUNT(*) AS total
                 FROM vpn_clients
                 WHERE user_id = ?
                   AND status IN ('pending', 'active')
-            """, (user_id,))
-            active_count = (await cursor.fetchone())[0]
+            """, (user_id,)).fetchone()["total"]
 
-            if active_count >= self.MAX_DEVICES:
-                await db.rollback()
+            if count >= self.MAX_DEVICES:
                 raise ValueError(
-                    f"Maximum {self.MAX_DEVICES} devices per user"
+                    "Достигнут лимит устройств"
                 )
 
-            await db.execute("""
+            client_id = self.generate_client_id(user_id)
+            client_uuid = self.generate_vless_uuid()
+            now = self._now()
+
+            connection.execute("""
                 INSERT INTO vpn_clients (
                     client_id,
                     user_id,
@@ -140,158 +184,97 @@ class NeVPNServerCore:
                 client_name,
                 now,
                 now,
-                vless_uuid
+                client_uuid
             ))
-
-            await db.commit()
 
         return {
             "client_id": client_id,
-            "vless_uuid": vless_uuid,
             "user_id": user_id,
             "client_name": client_name,
             "status": "pending",
-            "created_at": now
+            "vless_uuid": client_uuid
         }
 
-    async def get_clients(self, user_id: int):
-        async with aiosqlite.connect(self.database) as db:
-            cursor = await db.execute("""
-                SELECT
-                    client_id,
-                    vless_uuid,
-                    client_name,
-                    status,
-                    created_at
+    def get_clients(self, user_id):
+        with self._connect() as connection:
+            rows = connection.execute("""
+                SELECT *
                 FROM vpn_clients
                 WHERE user_id = ?
                 ORDER BY created_at DESC
-            """, (user_id,))
-            rows = await cursor.fetchall()
+            """, (int(user_id),)).fetchall()
 
-        return [
-            {
-                "client_id": row[0],
-                "vless_uuid": row[1],
-                "client_name": row[2],
-                "status": row[3],
-                "created_at": row[4]
-            }
-            for row in rows
-        ]
+        return [dict(row) for row in rows]
 
-    async def get_client(self, client_id: str):
-        async with aiosqlite.connect(self.database) as db:
-            cursor = await db.execute("""
-                SELECT
-                    client_id,
-                    user_id,
-                    vless_uuid,
-                    client_name,
-                    status,
-                    created_at
+    def get_client(self, client_id):
+        with self._connect() as connection:
+            row = connection.execute("""
+                SELECT *
                 FROM vpn_clients
                 WHERE client_id = ?
-            """, (client_id,))
-            row = await cursor.fetchone()
+            """, (str(client_id),)).fetchone()
 
-        if not row:
-            return None
+        return dict(row) if row else None
 
-        return {
-            "client_id": row[0],
-            "user_id": row[1],
-            "vless_uuid": row[2],
-            "client_name": row[3],
-            "status": row[4],
-            "created_at": row[5]
-        }
+    def get_active_vless_clients(self):
+        now = self._now()
 
-    async def get_active_vless_clients(self):
-        """Return non-revoked clients for the Xray configuration builder."""
-        async with aiosqlite.connect(self.database) as db:
-            cursor = await db.execute("""
+        with self._connect() as connection:
+            rows = connection.execute("""
                 SELECT
-                    client_id,
-                    user_id,
-                    vless_uuid,
-                    client_name,
-                    status
-                FROM vpn_clients
-                WHERE status IN ('pending', 'active')
-                  AND vless_uuid IS NOT NULL
-                  AND vless_uuid != ''
-                ORDER BY created_at ASC
-            """)
-            rows = await cursor.fetchall()
+                    vc.client_id,
+                    vc.user_id,
+                    vc.client_name,
+                    vc.vless_uuid,
+                    vc.status
+                FROM vpn_clients AS vc
+                INNER JOIN subscriptions AS s
+                    ON s.user_id = vc.user_id
+                WHERE vc.status = 'active'
+                  AND s.status = 'active'
+                  AND CAST(s.expires_at AS REAL) > ?
+                ORDER BY vc.created_at ASC
+            """, (now,)).fetchall()
 
-        return [
-            {
-                "client_id": row[0],
-                "user_id": row[1],
-                "vless_uuid": row[2],
-                "client_name": row[3],
-                "status": row[4]
-            }
-            for row in rows
-        ]
+        return [dict(row) for row in rows]
 
-    async def activate_client(self, client_id: str, user_id: int):
-        now = int(time.time())
-        async with aiosqlite.connect(self.database) as db:
-            cursor = await db.execute("""
+    def activate_client(self, client_id, user_id):
+        user_id = int(user_id)
+
+        if not self.check_access(user_id):
+            return False
+
+        with self._connect() as connection:
+            cursor = connection.execute("""
                 UPDATE vpn_clients
                 SET status = 'active',
                     updated_at = ?
                 WHERE client_id = ?
                   AND user_id = ?
-                  AND status = 'pending'
-            """, (now, client_id, user_id))
-            await db.commit()
+                  AND status IN ('pending', 'active')
+            """, (
+                self._now(),
+                str(client_id),
+                user_id
+            ))
+
             return cursor.rowcount > 0
 
-    async def revoke_client(self, client_id: str, user_id: int):
-        now = int(time.time())
-        async with aiosqlite.connect(self.database) as db:
-            cursor = await db.execute("""
+    def revoke_client(self, client_id, user_id):
+        with self._connect() as connection:
+            cursor = connection.execute("""
                 UPDATE vpn_clients
                 SET status = 'revoked',
                     updated_at = ?
                 WHERE client_id = ?
                   AND user_id = ?
-                  AND status != 'revoked'
-            """, (now, client_id, user_id))
-            await db.commit()
+            """, (
+                self._now(),
+                str(client_id),
+                int(user_id)
+            ))
+
             return cursor.rowcount > 0
-
-    async def check_access(self, user_id: int):
-        from database.db import get_subscription
-
-        subscription = await get_subscription(user_id)
-
-        if not subscription:
-            return {
-                "allowed": False,
-                "reason": "subscription_not_found"
-            }
-
-        if subscription["status"] != "active":
-            return {
-                "allowed": False,
-                "reason": "subscription_inactive"
-            }
-
-        if subscription["expires_at"] <= int(time.time()):
-            return {
-                "allowed": False,
-                "reason": "subscription_expired"
-            }
-
-        return {
-            "allowed": True,
-            "plan": subscription["plan"],
-            "expires_at": subscription["expires_at"]
-        }
 
 
 server_core = NeVPNServerCore()
